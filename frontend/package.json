@@ -1,0 +1,24 @@
+{
+  "name": "heatlens-frontend",
+  "private": true,
+  "version": "2.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "6.3.0",
+    "vite": "8.3.8",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-leaflet": "5.0.0",
+    "leaflet": "1.9.4",
+    "recharts": "3.10.1",
+    "react-is": "19.3.1",
+    "lucide-react": "1.74.0",
+    "@maplibre/maplibre-gl-leaflet": "^0.1.4",
+    "maplibre-gl": "^6.17.0"
+  }
+}
