@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownToLine, BarChart3, BrainCircuit,
   ChevronRight, Database, FileSpreadsheet,
@@ -30,6 +30,7 @@ function OpenFreeMapLayer() {
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/$/, '');
+const LOCATION_SEARCH_CACHE = new Map();
 const navItems = [
   { id: 'overview', label: 'Overview', icon: BarChart3 },
   { id: 'map', label: 'Explore map', icon: MapIcon },
@@ -94,47 +95,76 @@ function CitySearch({ currentLocation, onSelect, disabled }) {
   const [searching, setSearching] = useState(false);
   const [open, setOpen] = useState(false);
   const [searchError, setSearchError] = useState('');
+  const [retryKey, setRetryKey] = useState(0);
 
   useEffect(() => {
     if (currentLocation?.label && !open) setQuery(currentLocation.label);
-  }, [currentLocation, open]);
+    // Only sync when the loaded location changes. Closing the result menu after
+    // a selection must not overwrite the city that is currently being loaded.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentLocation]);
 
   useEffect(() => {
-    const term = query.trim();
+    const term = query.trim().replace(/\s+/g, ' ');
     if (term.length < 2 || !open) {
       setResults([]);
+      setSearching(false);
       setSearchError('');
       return undefined;
     }
-    let cancelled = false;
-    const timer = window.setTimeout(async () => {
-      setSearching(true);
+
+    const cacheKey = term.toLocaleLowerCase();
+    const cached = LOCATION_SEARCH_CACHE.get(cacheKey);
+    if (cached) {
+      setResults(cached);
       setSearchError('');
+      setSearching(false);
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    setSearching(true);
+    setSearchError('');
+
+    const timer = window.setTimeout(async () => {
       try {
-        const payload = await api(`/api/locations/search?name=${encodeURIComponent(term)}`);
-        if (!cancelled) setResults(payload.results || []);
+        const payload = await api(`/api/locations/search?name=${encodeURIComponent(term)}`, {
+          signal: controller.signal,
+        });
+        if (!active) return;
+        const found = payload.results || [];
+        if (found.length) LOCATION_SEARCH_CACHE.set(cacheKey, found);
+        setResults(found);
       } catch (err) {
-        if (!cancelled) setSearchError('Location search is temporarily unavailable.');
+        if (!active || err.name === 'AbortError') return;
+        setResults([]);
+        setSearchError(err.message || 'City search could not reach the location service. Please try again.');
       } finally {
-        if (!cancelled) setSearching(false);
+        if (active) setSearching(false);
       }
     }, 350);
+
     return () => {
-      cancelled = true;
+      active = false;
       window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [query, open]);
+  }, [query, open, retryKey]);
 
   const choose = (location) => {
     setQuery(location.label);
     setOpen(false);
     setResults([]);
+    setSearchError('');
     onSelect(location);
   };
 
+  const showDropdown = open && query.trim().length >= 2;
+
   return (
-    <div className="city-search">
-      <Search size={16} className="city-search-icon" />
+    <div className={`city-search ${searching ? 'is-searching' : ''}`}>
+      <Search size={19} className="city-search-icon" />
       <input
         value={query}
         onChange={(event) => { setQuery(event.target.value); setOpen(true); }}
@@ -149,15 +179,19 @@ function CitySearch({ currentLocation, onSelect, disabled }) {
         autoComplete="off"
         disabled={disabled}
       />
-      {searching && <span className="search-status">Searching</span>}
-      {open && (results.length > 0 || searchError || (query.trim().length >= 2 && !searching)) && (
-        <div className="city-results">
-          {searchError ? <div className="city-result-empty">{searchError}</div> : results.length ? results.map((location) => (
-            <button type="button" key={location.id || `${location.latitude}-${location.longitude}`} onMouseDown={(event) => event.preventDefault()} onClick={() => choose(location)}>
-              <MapPin size={15} />
+      {searching && <span className="search-inline-status"><span className="mini-spinner" />Searching…</span>}
+      {showDropdown && (
+        <div className="city-results" role="listbox" aria-label="City search results">
+          {searching ? (
+            <div className="city-search-feedback"><span className="mini-spinner" /><span><strong>Searching cities…</strong><small>Finding matching places worldwide</small></span></div>
+          ) : searchError ? (
+            <div className="city-result-error"><span>{searchError}</span><button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => setRetryKey((key) => key + 1)}>Try again</button></div>
+          ) : results.length ? results.map((location) => (
+            <button type="button" role="option" aria-selected="false" key={location.id || `${location.latitude}-${location.longitude}`} onMouseDown={(event) => event.preventDefault()} onClick={() => choose(location)}>
+              <MapPin size={17} />
               <span><strong>{location.name}</strong><small>{[location.admin1, location.country].filter(Boolean).join(', ')}</small></span>
             </button>
-          )) : <div className="city-result-empty">No matching places found.</div>}
+          )) : <div className="city-result-empty">No matching places found. Try a different spelling.</div>}
         </div>
       )}
     </div>
@@ -223,6 +257,14 @@ function Overview({ summary, trends, cells, location }) {
   );
 }
 
+function MapViewportSync({ center }) {
+  const map = useMap();
+  useEffect(() => {
+    map.setView(center, 10, { animate: false });
+  }, [map, center[0], center[1]]);
+  return null;
+}
+
 function ClimateMap({ cells, osmFeatures, location }) {
   const [metric, setMetric] = useState('mean_daily_max_c');
   const selected = useMemo(() => cells.filter((row) => Number.isFinite(Number(row.latitude)) && Number.isFinite(Number(row.longitude))), [cells]);
@@ -255,6 +297,7 @@ function ClimateMap({ cells, osmFeatures, location }) {
         </div>
         <div className="map-shell">
           <MapContainer center={center} zoom={10} scrollWheelZoom className="heat-map">
+            <MapViewportSync center={center} />
             <OpenFreeMapLayer />
             {selected.map((row) => (
               <CircleMarker key={row.grid_id} center={[row.latitude, mapLongitude(row.longitude)]} radius={9}
@@ -400,41 +443,67 @@ export default function App() {
   const [selectedLocation, setSelectedLocation] = useState(null);
   const [loading, setLoading] = useState(true);
   const [ingesting, setIngesting] = useState(false);
+  const [loadingLocationName, setLoadingLocationName] = useState('');
+  const ingestLockRef = useRef(false);
+  const refreshSequenceRef = useRef(0);
   const [osmLoading, setOsmLoading] = useState(false);
   const [error, setError] = useState('');
   const [lastUpdated, setLastUpdated] = useState(new Date());
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
+  const refresh = useCallback(async ({ showLoading = true } = {}) => {
+    const sequence = ++refreshSequenceRef.current;
+    if (showLoading) setLoading(true);
     setError('');
     try {
-      const meta = await api('/api/metadata');
+      const [meta, osm] = await Promise.all([
+        api('/api/metadata'),
+        api('/api/osm/features'),
+      ]);
+      if (sequence !== refreshSequenceRef.current) return;
       setMetadata(meta);
       setSelectedLocation(meta.location || null);
-      const osm = await api('/api/osm/features');
       setOsmFeatures(osm);
+
       if (!meta.data_loaded) {
         setSummary(null); setCells([]); setTrends([]); setModel(null);
         return;
       }
+
       const [nextSummary, nextCells, nextTrends] = await Promise.all([
         api('/api/summary'), api('/api/grid-cells'), api('/api/trends'),
       ]);
-      setSummary(nextSummary); setCells(nextCells); setTrends(nextTrends);
-      try { setModel(await api('/api/model/metrics')); }
-      catch (modelError) { setModel({ error: modelError.message }); }
+      if (sequence !== refreshSequenceRef.current) return;
+      setSummary(nextSummary);
+      setCells(nextCells);
+      setTrends(nextTrends);
+      setModel(null);
       setLastUpdated(new Date());
+
+      // The model fit is the slowest optional dashboard request. Do not make
+      // the user wait for it before showing the new city's climate overview.
+      if (showLoading) setLoading(false);
+      api('/api/model/metrics')
+        .then((nextModel) => {
+          if (sequence === refreshSequenceRef.current) setModel(nextModel);
+        })
+        .catch((modelError) => {
+          if (sequence === refreshSequenceRef.current) setModel({ error: modelError.message });
+        });
     } catch (err) {
-      setError(err.message);
+      if (sequence === refreshSequenceRef.current) setError(err.message);
     } finally {
-      setLoading(false);
+      if (showLoading && sequence === refreshSequenceRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
 
   const loadLocation = async (location) => {
+    if (ingestLockRef.current) return;
+    ingestLockRef.current = true;
+    const cityName = location.name || location.label;
     setIngesting(true);
+    setLoadingLocationName(cityName);
     setError('');
     try {
       await api('/api/ingest/location', {
@@ -449,13 +518,15 @@ export default function App() {
           end_date: '2025-12-31',
         }),
       });
-      setSelectedLocation(location);
       setActivePage('overview');
-      await refresh();
+      await refresh({ showLoading: false });
     } catch (err) {
-      setError(`Could not load climate data for ${location.name}. ${err.message}`);
+      const reason = err.message?.trim() || 'The climate data service did not respond. Please try again.';
+      setError(`Could not load climate data for ${cityName}. ${reason}`);
     } finally {
+      ingestLockRef.current = false;
       setIngesting(false);
+      setLoadingLocationName('');
     }
   };
 
@@ -469,7 +540,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(metadata.study_bbox),
       });
-      await refresh();
+      await refresh({ showLoading: false });
     } catch (err) {
       setError(`Could not load map context. ${err.message}`);
     } finally {
@@ -493,11 +564,16 @@ export default function App() {
           <div className="breadcrumb">HeatLens <span>/</span> {active?.label}</div>
           <div className="topbar-right">
             <CitySearch currentLocation={selectedLocation} onSelect={loadLocation} disabled={ingesting} />
-            {ingesting && <span className="search-status loading-city">Loading city…</span>}
             {dataLoaded && <button className="icon-button refresh-button" onClick={refresh} title="Refresh data"><RefreshCw size={16} /></button>}
             <div className="avatar">HL</div>
           </div>
         </header>
+        {ingesting && (
+          <div className="city-load-banner" role="status" aria-live="polite">
+            <span className="large-spinner" />
+            <span><strong>Loading climate data for {loadingLocationName}…</strong><small>Fetching historical climate records and updating the dashboard. This can take a little while.</small></span>
+          </div>
+        )}
         <div className="page-content">
           {error && <Notice type="error">{error}</Notice>}
           {loading ? <div className="loading-state"><div className="loader" /><strong>Loading HeatLens…</strong></div> : !dataLoaded ? <EmptyData /> : <>

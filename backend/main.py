@@ -8,10 +8,12 @@ All ingested data is held in process memory only; no dataset is written to disk.
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import math
 import os
+import time
 from datetime import date
 from typing import Any
 
@@ -45,6 +47,11 @@ DAILY_VARIABLES = [
 DATA = pd.DataFrame()
 OSM_FEATURES: list[dict[str, Any]] = []
 DATA_METADATA: dict[str, Any] = {}
+
+# Geocoding cache reduces repeated upstream requests while a user types.
+GEOCODING_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+GEOCODING_CACHE_TTL_SECONDS = 900
+GEOCODING_CACHE_MAX_ITEMS = 200
 
 MODEL_FEATURES = [
     "tmax_today_c",
@@ -323,25 +330,54 @@ def metadata() -> dict[str, Any]:
 
 @app.get("/api/locations/search")
 async def search_locations(name: str) -> dict[str, Any]:
-    query = name.strip()
+    query = " ".join(name.split())
     if len(query) < 2:
         return {"results": []}
-    try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(15.0), headers={
-            "User-Agent": "HeatLens (open climate data explorer)"
-        }) as client:
-            response = await client.get(GEOCODING_URL, params={
-                "name": query, "count": 10, "language": "en", "format": "json"
-            })
-            response.raise_for_status()
-            payload = response.json()
-    except httpx.HTTPStatusError as exc:
-        raise HTTPException(status_code=502, detail=f"Location search returned HTTP {exc.response.status_code}.") from exc
-    except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(status_code=502, detail=f"Location search is temporarily unavailable: {exc}") from exc
+
+    cache_key = query.casefold()
+    cached = GEOCODING_CACHE.get(cache_key)
+    now = time.monotonic()
+    if cached and now - cached[0] < GEOCODING_CACHE_TTL_SECONDS:
+        return {"results": cached[1], "cached": True}
+
+    # Retry transient rate-limit/provider errors. The frontend also cancels
+    # obsolete searches and waits for typing to pause before calling this route.
+    payload: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=3.0), headers={
+        "User-Agent": "HeatLens (open climate data explorer)"
+    }) as client:
+        for attempt in range(3):
+            try:
+                response = await client.get(GEOCODING_URL, params={
+                    "name": query, "count": 10, "language": "en", "format": "json"
+                })
+                if response.status_code == 429 or response.status_code in {500, 502, 503, 504}:
+                    response.raise_for_status()
+                response.raise_for_status()
+                payload = response.json()
+                break
+            except httpx.HTTPStatusError as exc:
+                last_error = exc
+                if exc.response.status_code not in {429, 500, 502, 503, 504} or attempt == 2:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Location search provider returned HTTP {exc.response.status_code}. Please retry."
+                    ) from exc
+            except (httpx.TimeoutException, httpx.NetworkError, ValueError) as exc:
+                last_error = exc
+                if attempt == 2:
+                    raise HTTPException(
+                        status_code=502,
+                        detail="The location service did not respond. Please try the search again."
+                    ) from exc
+            await asyncio.sleep(0.4 * (attempt + 1))
+
+    if payload is None:
+        raise HTTPException(status_code=502, detail="Location search is temporarily unavailable. Please retry.") from last_error
 
     results = []
-    for item in payload.get("results", []):
+    for item in payload.get("results") or []:
         if item.get("latitude") is None or item.get("longitude") is None:
             continue
         name_part = str(item.get("name") or "")
@@ -355,7 +391,20 @@ async def search_locations(name: str) -> dict[str, Any]:
             "timezone": item.get("timezone") or "auto", "label": label,
             "feature_code": item.get("feature_code"),
         })
-    return {"results": results}
+
+    # Put an exact or prefix name match first without discarding other valid
+    # places with similar names in other countries.
+    folded_query = query.casefold()
+    results.sort(key=lambda item: (
+        0 if item["name"].casefold() == folded_query else
+        1 if item["name"].casefold().startswith(folded_query) else 2
+    ))
+
+    if len(GEOCODING_CACHE) >= GEOCODING_CACHE_MAX_ITEMS:
+        oldest_key = min(GEOCODING_CACHE, key=lambda key: GEOCODING_CACHE[key][0])
+        GEOCODING_CACHE.pop(oldest_key, None)
+    GEOCODING_CACHE[cache_key] = (time.monotonic(), results)
+    return {"results": results, "cached": False}
 
 
 @app.post("/api/ingest/location")
@@ -379,18 +428,46 @@ async def ingest_location(request: LocationIngestRequest) -> dict[str, Any]:
         "models": "era5_land",
     }
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0), headers={
+        payload = None
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0), headers={
             "User-Agent": "HeatLens (open climate data explorer)"
         }) as client:
-            response = await client.get(OPEN_METEO_URL, params=params)
-            response.raise_for_status()
-            payload = response.json()
+            for attempt in range(3):
+                try:
+                    response = await client.get(OPEN_METEO_URL, params=params)
+                    response.raise_for_status()
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(1.0 * (attempt + 1))
+                        continue
+                    break
+                except httpx.HTTPStatusError as exc:
+                    # Open-Meteo may briefly rate-limit a multi-coordinate,
+                    # multi-year archive request. Retry only transient statuses.
+                    if exc.response.status_code not in {429, 500, 502, 503, 504} or attempt == 2:
+                        detail = exc.response.text[:500]
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"Open-Meteo returned HTTP {exc.response.status_code}: {detail}"
+                        ) from exc
+                except (httpx.TimeoutException, httpx.NetworkError):
+                    if attempt == 2:
+                        raise
+                await asyncio.sleep(1.0 * (attempt + 1))
+        if payload is None:
+            raise ValueError("The climate data provider returned no response after retries.")
         new_data = parse_open_meteo(payload)
-    except httpx.HTTPStatusError as exc:
-        detail = exc.response.text[:500]
-        raise HTTPException(status_code=502, detail=f"Open-Meteo returned HTTP {exc.response.status_code}: {detail}") from exc
+    except HTTPException:
+        raise
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-        raise HTTPException(status_code=502, detail=f"Could not ingest real ERA5-Land data: {exc}") from exc
+        message = str(exc).strip() or exc.__class__.__name__
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not ingest real ERA5-Land data: {message}. Please retry the city selection."
+        ) from exc
 
     DATA = new_data
     OSM_FEATURES = []

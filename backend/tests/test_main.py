@@ -1,5 +1,6 @@
 from datetime import date
 
+import httpx
 import pandas as pd
 from fastapi.testclient import TestClient
 
@@ -245,3 +246,96 @@ def test_osm_ingestion_splits_date_line_study_area(monkeypatch):
     assert response.status_code == 200
     assert "1.08,179.9,1.52,180.0" in OSMClient.query
     assert "1.08,-180.0,1.52,-179.9" in OSMClient.query
+
+
+def test_location_search_uses_cache_for_repeated_exact_query(monkeypatch):
+    class GeocodingClient(_FakeAsyncClient):
+        calls = 0
+        payload = {
+            "results": [{
+                "id": 2988507,
+                "name": "Paris",
+                "admin1": "Ile-de-France",
+                "country": "France",
+                "country_code": "FR",
+                "latitude": 48.8566,
+                "longitude": 2.3522,
+                "timezone": "Europe/Paris",
+            }]
+        }
+
+        async def get(self, url, params=None):
+            self.__class__.calls += 1
+            return _FakeResponse(self.payload)
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", GeocodingClient)
+    main.GEOCODING_CACHE.pop("paris", None)
+    first = client.get("/api/locations/search?name=Paris")
+    second = client.get("/api/locations/search?name=  PARIS  ")
+
+    assert first.status_code == second.status_code == 200
+    assert second.json()["results"][0]["name"] == "Paris"
+    assert GeocodingClient.calls == 1
+    assert second.json()["cached"] is True
+
+
+def test_location_search_retries_temporary_provider_failure(monkeypatch):
+    class FlakyGeocodingClient(_FakeAsyncClient):
+        calls = 0
+        payload = {
+            "results": [{
+                "id": 2988507,
+                "name": "Paris",
+                "admin1": "Ile-de-France",
+                "country": "France",
+                "country_code": "FR",
+                "latitude": 48.8566,
+                "longitude": 2.3522,
+                "timezone": "Europe/Paris",
+            }]
+        }
+
+        async def get(self, url, params=None):
+            self.__class__.calls += 1
+            if self.__class__.calls == 1:
+                request = httpx.Request("GET", url)
+                response = httpx.Response(503, request=request, text="temporarily unavailable")
+                raise httpx.HTTPStatusError("temporary", request=request, response=response)
+            return _FakeResponse(self.payload)
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FlakyGeocodingClient)
+    main.GEOCODING_CACHE.pop("retry-paris", None)
+    response = client.get("/api/locations/search?name=retry-paris")
+    assert response.status_code == 200
+    assert response.json()["results"][0]["name"] == "Paris"
+    assert FlakyGeocodingClient.calls == 2
+
+
+def test_location_ingestion_retries_temporary_provider_failure(monkeypatch):
+    class FlakyClimateClient(_FakeAsyncClient):
+        calls = 0
+
+        async def get(self, url, params=None):
+            self.__class__.calls += 1
+            if self.__class__.calls == 1:
+                request = httpx.Request("GET", url)
+                response = httpx.Response(503, request=request, text="temporarily unavailable")
+                raise httpx.HTTPStatusError("temporary", request=request, response=response)
+            return _FakeResponse(self.payload)
+
+    monkeypatch.setattr(main.httpx, "AsyncClient", FlakyClimateClient)
+    main.DATA = pd.DataFrame()
+    main.DATA_METADATA = {}
+    main.OSM_FEATURES = []
+    response = client.post("/api/ingest/location", json={
+        "name": "Paris, France",
+        "latitude": 48.8566,
+        "longitude": 2.3522,
+        "timezone": "Europe/Paris",
+        "start_date": "2025-01-01",
+        "end_date": "2025-01-07",
+    })
+
+    assert response.status_code == 200
+    assert response.json()["location"]["name"] == "Paris, France"
+    assert FlakyClimateClient.calls == 2
