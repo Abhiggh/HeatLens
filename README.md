@@ -1,4 +1,5 @@
-# HeatLens
+<h1 align="center">HeatLens</h1>
+<p align="center"> <a href="https://heatlens-1.onrender.com"><strong>🚀 Launch App</strong></a></p>
 
 **Explore historical urban climate patterns across cities worldwide.**
 
