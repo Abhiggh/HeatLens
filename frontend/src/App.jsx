@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity, AlertTriangle, ArrowDownToLine, BarChart3, BrainCircuit,
   ChevronRight, Database, FileSpreadsheet,
@@ -87,6 +87,43 @@ function Notice({ type = 'error', children }) {
       <span>{children}</span>
     </div>
   );
+}
+
+// Keep a single page component error from taking down the entire application.
+// This also gives the visitor a visible recovery action instead of a blank screen.
+class PageErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return {
+      hasError: true,
+      message: error?.message || 'This section could not be displayed.',
+    };
+  }
+
+  componentDidCatch(error, info) {
+    console.error('HeatLens page render failed:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <section className="panel" role="alert" style={{ margin: '24px 0', padding: 24 }}>
+          <div className="eyebrow">SECTION UNAVAILABLE</div>
+          <h2 style={{ marginTop: 8 }}>This section could not be displayed</h2>
+          <p className="body-copy">The rest of HeatLens is still available. Refresh this page to try again.</p>
+          <p className="quiet-note">Details: {this.state.message}</p>
+          <button className="primary-button" type="button" onClick={() => window.location.reload()}>
+            Refresh HeatLens
+          </button>
+        </section>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 function CitySearch({ currentLocation, onSelect, disabled }) {
@@ -326,7 +363,25 @@ function ClimateMap({ cells, osmFeatures, location }) {
 }
 
 function SciencePage({ model }) {
-  const topFeatures = model?.feature_importance || [];
+  // The model request runs after the climate overview is displayed. A visitor
+  // can open this page before that request finishes, so render a loading state
+  // instead of dereferencing model.metrics while model is still null.
+  if (!model?.metrics) {
+    return (
+      <>
+        <SectionTitle eyebrow="CLIMATE ANALYTICS" title="Next-day temperature model" subtitle="A baseline model using recent weather patterns to estimate the next day's maximum air temperature." />
+        <section className="panel">
+          <div className="loading-state">
+            <div className="loader" />
+            <strong>Evaluating the climate model…</strong>
+            <p className="body-copy">The model results will appear here when evaluation is complete.</p>
+          </div>
+        </section>
+      </>
+    );
+  }
+
+  const topFeatures = Array.isArray(model.feature_importance) ? model.feature_importance : [];
   const chartRows = [...topFeatures].reverse().map((item) => ({ ...item, short: item.feature.replaceAll('_', ' ') }));
   return (
     <>
@@ -395,9 +450,13 @@ function PlanningPage() {
 }
 
 function DataPage({ metadata, cells, osmFeatures, onLoadOsm, osmLoading }) {
+  // Keep this screen resilient if an optional metadata field is absent.
+  const safeMetadata = metadata && typeof metadata === 'object' ? metadata : {};
+  const safeCells = Array.isArray(cells) ? cells : [];
+  const safeOsmFeatures = Array.isArray(osmFeatures) ? osmFeatures : [];
   const csvUrl = `${API_BASE}/api/export/powerbi.csv`;
   const geoUrl = `${API_BASE}/api/export/geojson`;
-  const location = metadata.location;
+  const location = safeMetadata.location && typeof safeMetadata.location === 'object' ? safeMetadata.location : {};
   return (
     <>
       <SectionTitle eyebrow="DATA & EXPORTS" title="Sources and downloads" subtitle="Review the selected city's source data and export the records used in the analysis." />
@@ -405,11 +464,11 @@ function DataPage({ metadata, cells, osmFeatures, onLoadOsm, osmLoading }) {
         <section className="panel">
           <div className="panel-heading"><div><h3>Climate dataset</h3><p>{location?.label || location?.name || 'Selected location'}</p></div><span className="mini-tag">ERA5-LAND</span></div>
           <div className="model-card-row"><span>Provider</span><strong>Open-Meteo</strong></div>
-          <div className="model-card-row"><span>Period</span><strong>{metadata.start_date} – {metadata.end_date}</strong></div>
+          <div className="model-card-row"><span>Period</span><strong>{safeMetadata.start_date || '—'} – {safeMetadata.end_date || '—'}</strong></div>
           <div className="model-card-row"><span>Grid resolution</span><strong>0.1° · approx. 11 km</strong></div>
-          <div className="model-card-row"><span>Grid cells</span><strong>{cells.length}</strong></div>
+          <div className="model-card-row"><span>Grid cells</span><strong>{safeCells.length}</strong></div>
           <p className="quiet-note">ERA5-Land represents gridded near-surface air temperature, not satellite surface temperature or a street-level reading.</p>
-          <p className="source-links"><a href={metadata.data_source_url} target="_blank" rel="noreferrer">Dataset documentation</a> · Data licence: {metadata.license}</p>
+          <p className="source-links"><a href={safeMetadata.data_source_url || '#'} target="_blank" rel="noreferrer">Dataset documentation</a> · Data licence: {safeMetadata.license || 'Not specified'}</p>
         </section>
         <section className="panel">
           <div className="panel-heading"><div><h3>Power BI & GIS exports</h3><p>Download the selected city's current analysis dataset.</p></div><FileSpreadsheet size={21} className="heading-icon" /></div>
@@ -418,14 +477,14 @@ function DataPage({ metadata, cells, osmFeatures, onLoadOsm, osmLoading }) {
         </section>
       </div>
       <section className="panel table-panel">
-        <div className="panel-heading"><div><h3>Grid summary</h3><p>{cells.length} returned ERA5-Land cells</p></div><span className="mini-tag">GRID CELLS</span></div>
+        <div className="panel-heading"><div><h3>Grid summary</h3><p>{safeCells.length} returned ERA5-Land cells</p></div><span className="mini-tag">GRID CELLS</span></div>
         <div className="table-wrap"><table><thead><tr><th>Grid ID</th><th>Latitude</th><th>Longitude</th><th>Mean air temp.</th><th>Mean daily max.</th><th>Days ≥40°C</th></tr></thead><tbody>
-          {cells.slice(0, 15).map((row) => <tr key={row.grid_id}><td className="strong-cell">{row.grid_id}</td><td>{num(row.latitude, 3)}</td><td>{num(row.longitude, 3)}</td><td>{num(row.mean_air_temp_c)} °C</td><td>{num(row.mean_daily_max_c)} °C</td><td>{num(row.heat_days_40c, 0)}</td></tr>)}
+          {safeCells.slice(0, 15).map((row) => <tr key={row.grid_id}><td className="strong-cell">{row.grid_id}</td><td>{num(row.latitude, 3)}</td><td>{num(row.longitude, 3)}</td><td>{num(row.mean_air_temp_c)} °C</td><td>{num(row.mean_daily_max_c)} °C</td><td>{num(row.heat_days_40c, 0)}</td></tr>)}
         </tbody></table></div>
       </section>
       <section className="panel osm-panel">
         <div className="panel-heading"><div><h3>OpenStreetMap context</h3><p>Mapped parks, localities and healthcare locations</p></div><Layers3 size={21} className="heading-icon" /></div>
-        <div className="osm-status-row"><strong>{osmFeatures.length.toLocaleString()} mapped features</strong><button className="secondary-button" onClick={onLoadOsm} disabled={osmLoading}>{osmLoading ? 'Loading…' : 'Refresh map context'}</button></div>
+        <div className="osm-status-row"><strong>{safeOsmFeatures.length.toLocaleString()} mapped features</strong><button className="secondary-button" onClick={onLoadOsm} disabled={osmLoading}>{osmLoading ? 'Loading…' : 'Refresh map context'}</button></div>
         <p className="source-links">© OpenStreetMap contributors · Open Database License (ODbL). Coverage varies by location.</p>
       </section>
     </>
@@ -576,13 +635,15 @@ export default function App() {
         )}
         <div className="page-content">
           {error && <Notice type="error">{error}</Notice>}
-          {loading ? <div className="loading-state"><div className="loader" /><strong>Loading HeatLens…</strong></div> : !dataLoaded ? <EmptyData /> : <>
-            {activePage === 'overview' && <Overview summary={summary} trends={trends} cells={cells} location={metadata.location} />}
-            {activePage === 'map' && <ClimateMap cells={cells} osmFeatures={osmFeatures} location={metadata.location} />}
-            {activePage === 'science' && (model?.error ? <Notice type="error">Model evaluation unavailable: {model.error}</Notice> : <SciencePage model={model} />)}
-            {activePage === 'planning' && <PlanningPage />}
-            {activePage === 'data' && <DataPage metadata={metadata} cells={cells} osmFeatures={osmFeatures} onLoadOsm={loadOsm} osmLoading={osmLoading} />}
-          </>}
+          <PageErrorBoundary key={activePage}>
+            {loading ? <div className="loading-state"><div className="loader" /><strong>Loading HeatLens…</strong></div> : !dataLoaded ? <EmptyData /> : <>
+              {activePage === 'overview' && <Overview summary={summary} trends={trends} cells={cells} location={metadata.location} />}
+              {activePage === 'map' && <ClimateMap cells={cells} osmFeatures={osmFeatures} location={metadata.location} />}
+              {activePage === 'science' && (model?.error ? <Notice type="error">Model evaluation unavailable: {model.error}</Notice> : <SciencePage model={model} />)}
+              {activePage === 'planning' && <PlanningPage />}
+              {activePage === 'data' && <DataPage metadata={metadata} cells={cells} osmFeatures={osmFeatures} onLoadOsm={loadOsm} osmLoading={osmLoading} />}
+            </>}
+          </PageErrorBoundary>
           <footer className="page-footer"><span>HeatLens · Global urban climate exploration</span><span>Open-Meteo ERA5-Land · OpenStreetMap</span></footer>
         </div>
       </main>
